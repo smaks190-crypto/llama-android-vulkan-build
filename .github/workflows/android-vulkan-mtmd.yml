@@ -1,0 +1,147 @@
+name: Android ARM64 Vulkan MTMD diagnostic CLI
+'on':
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: android-vulkan-build
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      LLAMA_REV: b95502ba9aa0eb73a2f4fc8878d7fbe6a847a0b9
+      NDK_REV: 29.0.14206865
+      VK_VERSION: 1.4.341.1
+      VK_SHA256: 3bf0f762afb6c79bc6a9d9fb5998745ccff928800a29619b501ed9de7fd9789b
+    steps:
+      - name: Verify prerequisites and fetch pinned public inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = x86_64
+          test "$(df -Pk "$RUNNER_TEMP" | awk 'END {print $4}')" -ge 8388608
+          ndk="$ANDROID_HOME/ndk/$NDK_REV"
+          grep -Fx "Pkg.Revision = $NDK_REV" "$ndk/source.properties"
+          test -f "$ndk/build/cmake/android.toolchain.cmake"
+          test -f "$ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/28/libvulkan.so"
+          for cmd in git curl cmake ninja tar sha256sum python3; do command -v "$cmd"; done
+          cmake --version
+          ninja --version
+          "$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version
+          work="$RUNNER_TEMP/android-vulkan"
+          mkdir -p "$work/src" "$work/sdk"
+          git -C "$work/src" init
+          git -C "$work/src" remote add origin https://github.com/ggml-org/llama.cpp.git
+          git -C "$work/src" fetch --depth=1 origin "$LLAMA_REV"
+          git -C "$work/src" checkout --detach FETCH_HEAD
+          test "$(git -C "$work/src" rev-parse HEAD)" = "$LLAMA_REV"
+          curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 300 --max-filesize 350000000 \
+            "https://sdk.lunarg.com/sdk/download/$VK_VERSION/linux/vulkan_sdk.tar.xz" -o "$work/sdk.tar.xz"
+          printf '%s  %s\n' "$VK_SHA256" "$work/sdk.tar.xz" | sha256sum -c -
+          tar -xJf "$work/sdk.tar.xz" -C "$work/sdk"
+          sdk="$work/sdk/$VK_VERSION/x86_64"
+          test -x "$sdk/bin/glslc"
+          test -f "$sdk/include/vulkan/vulkan.hpp"
+          spirv_config=$(find "$sdk" -type f -name SPIRV-HeadersConfig.cmake -print -quit)
+          test -n "$spirv_config"
+          "$sdk/bin/glslc" --version
+          printf 'NDK=%s\nSDK=%s\nSPIRV_DIR=%s\nWORK=%s\n' "$ndk" "$sdk" "$(dirname "$spirv_config")" "$work" >> "$GITHUB_ENV"
+      - name: Add bounded generic execution diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$WORK/src" <<'PY'
+          from pathlib import Path
+          import sys
+          root = Path(sys.argv[1])
+          def replace(path, old, new):
+              p = root / path
+              s = p.read_text()
+              assert s.count(old) == 1, (path, old)
+              p.write_text(s.replace(old, new))
+          # Trace actual dispatched scheduler splits, without tensor contents.
+          replace('ggml/src/ggml-backend.cpp',
+              '        if (!sched->callback_eval) {\n            enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);',
+              r'''        if (!sched->callback_eval) {
+              if (getenv("GGML_DIAGNOSTIC_SPLITS")) {
+                  int compute_nodes = 0;
+                  for (int j = 0; j < split->graph.n_nodes; ++j) {
+                      const auto op = split->graph.nodes[j]->op;
+                      if (op != GGML_OP_NONE && !ggml_is_view_op(op)) ++compute_nodes;
+                  }
+                  fprintf(stderr, "DIAG_SPLIT backend=%s nodes=%d compute=%d\n",
+                          ggml_backend_name(split_backend), split->graph.n_nodes, compute_nodes);
+              }
+              enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);''')
+          replace('tools/mtmd/clip.cpp', '#include <map>', '#include <map>\n#include <cstdio>')
+          replace('tools/mtmd/clip.cpp',
+              '    auto status = ggml_backend_sched_graph_compute(ctx->sched.get(), gf);',
+              r'''    fprintf(stderr, "DIAG_VISION_BEGIN width=%d height=%d\n", image_size_width, image_size_height);
+              const auto diagnostic_start = ggml_time_us();
+              auto status = ggml_backend_sched_graph_compute(ctx->sched.get(), gf);
+              fprintf(stderr, "DIAG_VISION_END status=%d graph_us=%lld\n", (int)status,
+                      (long long)(ggml_time_us() - diagnostic_start));''')
+          replace('tools/mtmd/clip.cpp',
+              '        const int n_tokens_out = embeddings->ne[1];',
+              '        const int n_tokens_out = embeddings->ne[1];\n        LOG_INF("DIAG_VISION_TOKENS %d\\n", n_tokens_out);')
+          replace('tools/mtmd/mtmd-cli.cpp',
+              '    mtmd_cli_context ctx(params);',
+              '    const auto diagnostic_load_start = ggml_time_us();\n    mtmd_cli_context ctx(params);\n    LOG_INF("DIAG_LOAD_US %lld\\n", (long long)(ggml_time_us()-diagnostic_load_start));')
+          PY
+          git -C "$WORK/src" diff --check
+          git -C "$WORK/src" diff > "$WORK/diagnostics.patch"
+          sha256sum "$WORK/diagnostics.patch"
+      - name: Cross-compile standalone Android CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          llvm="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          vk="$llvm/sysroot/usr/lib/aarch64-linux-android/28/libvulkan.so"
+          cmake -S "$WORK/src" -B "$WORK/build" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+            -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DGGML_LLAMAFILE=OFF \
+            -DGGML_BACKEND_DL=OFF -DGGML_VULKAN=ON \
+            -DLLAMA_BUILD_COMMON=ON -DLLAMA_BUILD_TOOLS=ON \
+            -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_APP=OFF -DLLAMA_BUILD_UI=OFF \
+            -DLLAMA_OPENSSL=OFF -DMTMD_VIDEO=OFF \
+            -DVulkan_LIBRARY="$vk" -DVulkan_INCLUDE_DIR="$SDK/include" \
+            -DVulkan_GLSLC_EXECUTABLE="$SDK/bin/glslc" -DSPIRV-Headers_DIR="$SPIRV_DIR"
+          grep -Fx 'GGML_VULKAN:BOOL=ON' "$WORK/build/CMakeCache.txt"
+          grep -E '^Vulkan_LIBRARY:[^=]+=' "$WORK/build/CMakeCache.txt" | grep -F "=$vk"
+          cmake --build "$WORK/build" --target llama-mtmd-cli --parallel 2
+      - name: Verify Android ELF and package only the CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/output"
+          out="$RUNNER_TEMP/output"
+          llvm="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          cp "$WORK/build/bin/llama-mtmd-cli" "$out/llama-mtmd-cli"
+          cp "$WORK/diagnostics.patch" "$out/diagnostics.patch"
+          "$llvm/llvm-readelf" -h -l -d "$out/llama-mtmd-cli" | tee "$out/ELF.txt"
+          grep -Eq 'Machine:.*AArch64' "$out/ELF.txt"
+          grep -F '/system/bin/linker64' "$out/ELF.txt"
+          grep -F 'Shared library: [libvulkan.so]' "$out/ELF.txt"
+          python3 - "$out/ELF.txt" <<'PY'
+          import re, sys
+          report = open(sys.argv[1]).read()
+          needed = set(re.findall(r'Shared library: \[([^\]]+)\]', report))
+          allowed = {'libvulkan.so', 'libc.so', 'libm.so', 'libdl.so', 'liblog.so', 'libandroid.so', 'libz.so'}
+          assert needed <= allowed, f'Unexpected shared dependencies: {needed - allowed}'
+          assert not re.search(r'\((?:RPATH|RUNPATH)\)', report), 'Unexpected runtime search path'
+          PY
+          printf 'llama.cpp=%s\nNDK=%s\nVulkan SDK=%s\nSDK SHA256=%s\nABI=arm64-v8a\nAndroid API=28\nGGML_VULKAN=ON\n' \
+            "$LLAMA_REV" "$NDK_REV" "$VK_VERSION" "$VK_SHA256" > "$out/BUILD.txt"
+          (cd "$out"; sha256sum llama-mtmd-cli ELF.txt BUILD.txt diagnostics.patch | tee SHA256SUMS; sha256sum -c SHA256SUMS)
+      - name: Retain verified candidate (not a release)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: android-arm64-vulkan-mtmd-cli
+          path: ${{ runner.temp }}/output/
+          if-no-files-found: error
+          retention-days: 1
