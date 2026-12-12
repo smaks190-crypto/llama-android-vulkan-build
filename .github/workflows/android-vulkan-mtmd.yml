@@ -1,4 +1,4 @@
-name: Android ARM64 Vulkan MTMD diagnostic CLI
+name: Android ARM64 Vulkan MTMD staged diagnostic CLI
 'on':
   workflow_dispatch:
 permissions:
@@ -113,7 +113,175 @@ jobs:
             -DVulkan_GLSLC_EXECUTABLE="$SDK/bin/glslc" -DSPIRV-Headers_DIR="$SPIRV_DIR"
           grep -Fx 'GGML_VULKAN:BOOL=ON' "$WORK/build/CMakeCache.txt"
           grep -E '^Vulkan_LIBRARY:[^=]+=' "$WORK/build/CMakeCache.txt" | grep -F "=$vk"
-          cmake --build "$WORK/build" --target llama-mtmd-cli --parallel 2
+          # Save the target graph and command list for reproducible diagnosis.
+          ninja -C "$WORK/build" -t query ggml-vulkan
+          ninja -C "$WORK/build" -t query llama-mtmd-cli
+          ninja -C "$WORK/build" -t commands llama-mtmd-cli > "$WORK/build-commands.txt"
+          grep -F 'ggml-vulkan.cpp' "$WORK/build-commands.txt"
+          export NINJA_STATUS='[%f/%t running=%r elapsed=%es] '
+          cat > "$WORK/build-monitor.py" <<'PY_MONITOR'
+          import json, os, re, signal, subprocess, sys, time
+          from pathlib import Path
+
+          build, target = sys.argv[1:3]
+          if target not in ('ggml-vulkan', 'llama-mtmd-cli'):
+              raise SystemExit('unexpected target')
+          interval = 15
+          start = time.monotonic()
+          # Only the explicitly launched build's process group is sampled; no environment dumps.
+          cancel_signal = None
+          def request_cancel(signum, frame):
+              # Never wait, print or re-enter cleanup from a signal handler.
+              global cancel_signal
+              if cancel_signal is None:
+                  cancel_signal = signum
+
+          signal.signal(signal.SIGTERM, request_cancel)
+          signal.signal(signal.SIGINT, request_cancel)
+          proc = subprocess.Popen(['cmake', '--build', build, '--target', target,
+                                   '--parallel', '2'], start_new_session=True)
+
+          def live_group():
+              # A leader may exit before its compiler children; ignore zombies.
+              for p in Path('/proc').iterdir():
+                  if not p.name.isdecimal():
+                      continue
+                  try:
+                      stat = (p/'stat').read_text()
+                      fields = stat[stat.rindex(')')+2:].split()
+                      if int(fields[2]) == proc.pid and fields[0] != 'Z':
+                          return True
+                  except (OSError, ValueError, IndexError):
+                      continue
+              return False
+
+          def cleanup_group():
+              def send(sig):
+                  try:
+                      os.killpg(proc.pid, sig)
+                  except ProcessLookupError:
+                      pass
+              send(signal.SIGTERM)
+              deadline = time.monotonic() + 5
+              while time.monotonic() < deadline:
+                  proc.poll()
+                  if not live_group():
+                      break
+                  time.sleep(0.1)
+              if live_group():
+                  send(signal.SIGKILL)
+              # Reap the direct child; verify remaining group members best-effort.
+              proc.wait(timeout=2)
+              deadline = time.monotonic() + 2
+              while live_group() and time.monotonic() < deadline:
+                  time.sleep(0.1)
+              return not live_group()
+
+          def sample():
+              mem = {}
+              for line in Path('/proc/meminfo').read_text().splitlines():
+                  key, _, value = line.partition(':')
+                  if key in ('MemAvailable', 'SwapTotal', 'SwapFree'):
+                      mem[key + '_KiB'] = int(value.split()[0])
+              rows = []
+              hz = os.sysconf('SC_CLK_TCK')
+              uptime = float(Path('/proc/uptime').read_text().split()[0])
+              for p in Path('/proc').iterdir():
+                  if not p.name.isdecimal():
+                      continue
+                  try:
+                      stat = (p/'stat').read_text()
+                      fields = stat[stat.rindex(')')+2:].split()
+                      if int(fields[2]) != proc.pid:
+                          continue
+                      args = (p/'cmdline').read_bytes().decode(errors='replace').split('\0')
+                      # Report only compiler executable and source/output basenames, not arbitrary argv.
+                      files = [Path(a).name for a in args if re.search(r'\.(?:cpp|cc|c|o|a|comp|spv)$', a)]
+                      rows.append(dict(pid=int(p.name), comm=stat[stat.index('(')+1:stat.rindex(')')],
+                          state=fields[0], elapsed_s=round(uptime-int(fields[19])/hz,1),
+                          cpu_s=round((int(fields[11])+int(fields[12]))/hz,1),
+                          rss_KiB=int(fields[21])*os.sysconf('SC_PAGE_SIZE')//1024,
+                          files=files[:12]))
+                  except (OSError, ValueError, IndexError):
+                      continue
+              oom = {}
+              try:
+                  for line in Path('/sys/fs/cgroup/memory.events').read_text().splitlines():
+                      k,v=line.split(); oom[k]=int(v)
+              except (OSError, ValueError):
+                  pass
+              print('BUILD_SAMPLE '+json.dumps(dict(target=target, elapsed_s=round(time.monotonic()-start,1),
+                  memory=mem, cgroup_memory_events=oom, processes=rows), sort_keys=True), flush=True)
+
+          def cancel():
+              signum = cancel_signal
+              rc = 128 + signum
+              print(f'BUILD_CANCEL target={target} elapsed_s={time.monotonic()-start:.3f} signal={signal.Signals(signum).name} signal_num={signum} exit={rc}', flush=True)
+              # Emit the marker first; a failed sample must not prevent cleanup.
+              try:
+                  sample()
+              except Exception as exc:
+                  print(f'BUILD_CANCEL_SAMPLE_ERROR target={target} type={type(exc).__name__}', flush=True)
+              clean = False
+              try:
+                  clean = cleanup_group()
+              except Exception as exc:
+                  print(f'BUILD_CLEANUP_ERROR target={target} type={type(exc).__name__}', flush=True)
+              finally:
+                  print(f'BUILD_END target={target} elapsed_s={time.monotonic()-start:.3f} exit={rc} cancelled=1 signal={signal.Signals(signum).name} group_clean={int(clean)}', flush=True)
+              raise SystemExit(rc)
+
+          print('BUILD_START '+target, flush=True)
+          try:
+              next_sample = start
+              while True:
+                  if cancel_signal is not None:
+                      cancel()
+                  now = time.monotonic()
+                  if now >= next_sample:
+                      sample()
+                      next_sample = time.monotonic() + interval
+                  try:
+                      # Poll promptly for cancellation without changing sampling cadence.
+                      rc=proc.wait(timeout=min(0.25, max(0.01, next_sample-time.monotonic())))
+                      break
+                  except subprocess.TimeoutExpired:
+                      pass
+              if cancel_signal is not None:
+                  cancel()
+              sample()
+              if cancel_signal is not None:
+                  cancel()
+          except SystemExit:
+              raise
+          except BaseException:
+              if proc.poll() is None or live_group():
+                  cleanup_group()
+              raise
+          print(f'BUILD_END target={target} elapsed_s={time.monotonic()-start:.3f} exit={rc if rc>=0 else 128-rc}', flush=True)
+          raise SystemExit(rc if rc>=0 else 128-rc)
+          PY_MONITOR
+          python3 -u "$WORK/build-monitor.py" "$WORK/build" ggml-vulkan
+          cp "$WORK/build/.ninja_log" "$WORK/vulkan-stage.ninja_log"
+          python3 -u "$WORK/build-monitor.py" "$WORK/build" llama-mtmd-cli
+          # Confirm reuse by comparing the recorded Vulkan object build entries.
+          python3 - "$WORK/vulkan-stage.ninja_log" "$WORK/build/.ninja_log" <<'PY_REUSE'
+          import sys
+          from pathlib import Path
+          def records(path):
+              result = {}
+              for line in Path(path).read_text().splitlines():
+                  fields = line.split('\t')
+                  if len(fields) == 5 and 'ggml-vulkan.dir/' in fields[3] and fields[3].endswith('.o'):
+                      result[fields[3]] = fields
+              return result
+          before, after = map(records, sys.argv[1:])
+          assert before, 'No Vulkan object records after first stage'
+          changed = [key for key, value in before.items() if after.get(key) != value]
+          print(f'VULKAN_REUSE objects={len(before)} changed_or_missing={len(changed)}')
+          for key in changed:
+              print('VULKAN_REBUILT', key)
+          PY_REUSE
       - name: Verify Android ELF and package only the CLI
         shell: bash
         run: |
@@ -141,7 +309,7 @@ jobs:
       - name: Retain verified candidate (not a release)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: android-arm64-vulkan-mtmd-cli
+          name: android-arm64-vulkan-mtmd-staged-cli
           path: ${{ runner.temp }}/output/
           if-no-files-found: error
           retention-days: 1
